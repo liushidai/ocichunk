@@ -1,0 +1,45 @@
+# OCIChunk 部署片段。合并到现有 Runner/BuildKit compose 项目中使用。
+#
+# 硬性约束：
+#   - 不声明 ports，不映射公网端口；
+#   - 不挂载 Docker Socket，不使用特权容器；
+#   - 不使用匿名卷或命名卷，配置只以 ./ 下 bind mount 只读挂载；
+#   - 网络必须能正常出站（不能设为 internal: true，否则无法访问 HTTPS 上游）。
+
+services:
+  ocichunk:
+    build:
+      context: ./ocichunk
+      dockerfile: Dockerfile
+    image: ocichunk:1.0.0
+    restart: unless-stopped
+    read_only: true
+    user: '10001:10001'
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 128
+    volumes:
+      - ./config/oci-proxy.yaml:/etc/ocichunk/config.yaml:ro
+      # 托管模式才增加 secret 文件 bind mount（宿主 0600，容器 UID 可读）：
+      # - ./secrets/proxy_user:/run/secrets/proxy_user:ro
+      # - ./secrets/proxy_password:/run/secrets/proxy_password:ro
+      # - ./secrets/zot_user:/run/secrets/zot_user:ro
+      # - ./secrets/zot_password:/run/secrets/zot_password:ro
+    command: ['--config', '/etc/ocichunk/config.yaml']
+    healthcheck:
+      test: ['CMD', '/usr/local/bin/ocichunk', '--config', '/etc/ocichunk/config.yaml', '--healthcheck']
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+    networks: [builder]
+
+networks:
+  builder: {}

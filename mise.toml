@@ -1,0 +1,26 @@
+[tools]
+go = "1.27.4"
+
+[tasks.build]
+description = "构建 ocichunk 二进制"
+run = "go build -trimpath -ldflags='-s -w' -o bin/ocichunk ./cmd/proxy"
+
+[tasks.test]
+description = "运行全部单元与集成测试"
+run = "go test ./..."
+
+[tasks.race]
+description = "竞态检测"
+run = "go test -race ./..."
+
+[tasks.vet]
+description = "静态检查"
+run = "go vet ./..."
+
+[tasks.fmt]
+description = "格式化代码"
+run = "gofmt -w cmd internal tests"
+
+[tasks.check]
+description = "提交前检查：格式、静态检查、测试"
+depends = ["fmt", "vet", "test"]

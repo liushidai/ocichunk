@@ -1,0 +1,17 @@
+# 构建产物
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# 本地配置与凭证，绝不提交
+/config/oci-proxy.yaml
+/secrets/*
+!/secrets/.gitkeep
+
+# 测试与工具产物
+/coverage.*
+*.log
+.idea/
+.DS_Store

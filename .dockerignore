@@ -1,0 +1,8 @@
+.git
+.idea
+bin
+dist
+*.test
+*.log
+secrets/*
+config/oci-proxy.yaml

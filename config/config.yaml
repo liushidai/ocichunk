@@ -1,0 +1,57 @@
+# OCIChunk 示例配置（不含任何凭证）。
+#
+# 部署者必须替换 upstream.url，并确保它是指向真实 Registry 的 HTTPS origin。
+# 上游地址只能由这份配置决定：请求参数、Host 或任意 Header 都无法改变目标。
+
+server:
+  # 仅在受信 Compose 网络内监听，不映射公网端口。
+  listen: ':8080'
+  # 代理自身认证：none 或 basic。
+  # 使用 basic 时必须配置 username_file / password_file（只读 bind mount，宿主 0600），
+  # 且 upstream.auth.mode 必须为 basic：本地凭证不能与上游透传同时启用。
+  auth:
+    mode: none
+  # 可选 TLS：跨主机访问代理时必须启用，不得跳过证书校验。
+  # 证书必须包含 SAN（DNS 或 IP），否则内置健康检查无法校验并会明确失败。
+  # tls:
+  #   cert_file: /etc/ocichunk/tls/cert.pem
+  #   key_file: /etc/ocichunk/tls/key.pem
+
+upstream:
+  # 示例地址，部署者必须替换。必须是 https origin，不能含用户信息、query、fragment 或路径。
+  url: https://registry.example.com
+  # passthrough：把客户端 Authorization 透传给上游（Gitea Secrets 注入 Zot 账号）。
+  # basic：使用独立托管凭证；此模式强制要求 server.auth.mode=basic。
+  # 合法组合只有 none+passthrough 与 basic+basic。
+  auth:
+    mode: passthrough
+    # username_file: /run/secrets/zot_user
+    # password_file: /run/secrets/zot_password
+
+upload:
+  # 分片目标大小，默认 16 MiB。上游公布 OCI-Chunk-Min-Length 时，非末块会自动放大到该值。
+  # 「末块」指结束整个 Blob 的请求（带 body 的 PUT、单次 POST）的尾部；会话式 PATCH
+  # 不足该值的尾部由代理暂存，随下一次请求发送，不单独发往上游。
+  chunk_bytes: 16777216
+  # 单次上游请求体上限，默认 64 MiB，必须 >= chunk_bytes。
+  # 同样约束 Manifest 等普通转发请求体，超过返回 413。
+  max_request_bytes: 67108864
+  # 同时进行的上传数，1..64。
+  max_concurrent: 2
+  # 单分片重试次数与指数退避区间。max_retries 为 0 表示不重试。
+  max_retries: 5
+  retry_base: 1s
+  retry_max: 15s
+  # 单个上游请求超时：从发出请求到收到上游响应头（含请求体发送）。
+  # 不是整次上传的总时长；Blob 下载的响应体流式转发也不受此限制。
+  request_timeout: 120s
+  # 空闲会话回收时间。
+  session_idle_timeout: 30m
+  # 内存中会话数量上限。
+  max_sessions: 128
+
+log:
+  # debug / info / warn / error
+  level: info
+  # json / text
+  format: json
