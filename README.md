@@ -72,40 +72,29 @@ curl -sS -i http://127.0.0.1:8080/readyz
 
 ## 容器部署
 
-[`compose.yaml`](compose.yaml) 是**合入已有 Runner/BuildKit 项目的部署片段**，不是在
-本仓库根目录原样 `docker compose up` 的独立栈。片段中的路径都相对于**部署项目目录**：
+把 [`compose.yaml`](compose.yaml) 中的 `services.ocichunk` 合入已有的 Runner/BuildKit
+Compose 项目，并让 OCIChunk 与 BuildKit 接入同一个网络（示例使用 `builder`）。服务不会
+映射宿主端口，默认拉取 `ghcr.io/liushidai/ocichunk:latest`，无需下载源码或本地构建。
+如果该镜像包为私有，先执行 `docker login ghcr.io`。
 
-- `build.context: ./ocichunk` → 代理源码需放在 `<部署项目>/ocichunk/`；
-- 配置挂载 `./config/oci-proxy.yaml` → 需放在 `<部署项目>/config/oci-proxy.yaml`；
-- 服务加入现有的 `builder` 网络，不声明 `ports`。
-
-在部署项目根目录执行（若源码已在 `./ocichunk/`，跳过克隆）：
+在部署项目根目录准备配置并启动：
 
 ```bash
-git clone https://github.com/liushidai/ocichunk.git ./ocichunk
 mkdir -p config
-cp -n ./ocichunk/config/config.yaml ./config/oci-proxy.yaml
-"${EDITOR:-vi}" ./config/oci-proxy.yaml                # 至少修改 upstream.url
-# 将 ./ocichunk/compose.yaml 中的 services.ocichunk 合并到部署项目的 Compose 文件
-
-docker compose up -d --build ocichunk
-docker compose logs --tail=100 ocichunk
-
-# 容器内自检，与 compose healthcheck 等价（distroless 无 shell，直接执行二进制）
-docker compose exec ocichunk /usr/local/bin/ocichunk \
-  --config /etc/ocichunk/config.yaml --healthcheck
-docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q ocichunk)"
+if [ ! -e config/oci-proxy.yaml ]; then
+  curl -fsSL https://raw.githubusercontent.com/liushidai/ocichunk/main/config/config.yaml \
+    -o config/oci-proxy.yaml
+fi
+"${EDITOR:-vi}" config/oci-proxy.yaml  # 至少修改 upstream.url
+docker compose up -d ocichunk
+docker compose ps ocichunk
 ```
 
-若部署项目已声明 `builder` 网络，只保留片段里的 service，删除片段末尾重复的 `networks:`
-定义。也可以单独构建镜像：`docker build -t ocichunk:1.0.0 ./ocichunk`。
+更新时重新执行 `docker compose up -d ocichunk`。如果需要固定版本，可将 `latest` 换成
+[已发布的镜像标签](https://github.com/liushidai/ocichunk/pkgs/container/ocichunk)。
 
-镜像基础层固定到 digest（见 [`Dockerfile`](Dockerfile)），运行阶段为 distroless `nonroot`，
-固定 UID/GID `10001`，只读根文件系统。代理在 Compose 内网使用明文 HTTP，**仅限单主机受信
-网络**；跨主机访问必须启用 `server.tls` 并让客户端信任该证书，同时把证书只读挂载进容器。
-
-容器本身的安全约束（`read_only`、`cap_drop: [ALL]`、`no-new-privileges`、非 root、
-不映射端口、不挂 Docker Socket、无数据卷）已写入 [`compose.yaml`](compose.yaml)。
+代理在 Compose 内网使用明文 HTTP，**仅限单主机受信网络**；跨主机访问必须启用
+`server.tls`，将证书只读挂载进容器，并让客户端信任该证书。
 
 ## 构建缓存对接
 

@@ -1,0 +1,192 @@
+# CI：PR 与 main 的检查、PR 容器冒烟、push main 独立版本发布，锁内晋升 latest。
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# 同一个 PR 的旧运行可取消；main 的各次运行互不取消。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: 检查
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: false
+          cache-dependency-path: go.sum
+      # 格式检查只报告，不静默修复。
+      - run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l cmd internal tests)"
+          if [[ -n "${unformatted}" ]]; then
+            printf '未通过 gofmt：\n%s\n' "${unformatted}" >&2
+            gofmt -d cmd internal tests
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  # PR 冒烟：双平台校验 + amd64 实跑，验证 Dockerfile 手工默认版本。
+  image:
+    name: 容器冒烟
+    needs: checks
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          outputs: type=cacheonly
+          push: false
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ocichunk:smoke
+      - name: 校验默认版本
+        run: |
+          set -euo pipefail
+          got="$(docker run --rm ocichunk:smoke --version)"
+          test "${got}" = 'ocichunk 1.0.0 (commit unknown)' || {
+            printf '默认版本不符：%q\n' "${got}" >&2; exit 1; }
+
+  # 发布：仅原仓库 push main 且检查通过；版本在本 job 生成，冒烟先于登录 GHCR。
+  publish:
+    name: 发布 GHCR
+    needs: checks
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'liushidai/ocichunk' &&
+      needs.checks.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # 版本：上海时间（精确到分钟）+ 运行编号 + 尝试编号。
+      - name: 生成版本
+        id: version
+        run: |
+          set -euo pipefail
+          v="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          [[ "${v}" =~ ^[0-9]{8}-[0-9]{4}-[1-9][0-9]*-[1-9][0-9]*$ ]] || {
+            printf '非法版本：%q\n' "${v}" >&2; exit 1; }
+          echo "version=${v}" >> "${GITHUB_OUTPUT}"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ocichunk:release-smoke
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            COMMIT=${{ github.sha }}
+      - name: 发布前冒烟
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          img=ocichunk:release-smoke
+          got="$(docker run --rm "${img}" --version)"
+          want="ocichunk ${VERSION} (commit ${COMMIT})"
+          [[ "${got}" == "${want}" ]] || {
+            printf '版本不符：期望 %q，实际 %q\n' "${want}" "${got}" >&2; exit 1; }
+          label() { docker image inspect --format "{{index .Config.Labels \"$1\"}}" "${img}"; }
+          test "$(label org.opencontainers.image.version)" = "${VERSION}"
+          test "$(label org.opencontainers.image.revision)" = "${COMMIT}"
+          test "$(label org.opencontainers.image.source)" = 'https://github.com/liushidai/ocichunk'
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: push
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/liushidai/ocichunk:${{ steps.version.outputs.version }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            COMMIT=${{ github.sha }}
+
+  # 晋升 latest：串行持锁，仅当当前 main 仍是本次提交时才移动标签。
+  promote:
+    name: 晋升 latest
+    needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.repository == 'liushidai/ocichunk' && needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: ocichunk-latest
+      # max：最多 100 个待执行排队；不使用 single（会替换 pending，让当前 main 丢机会）。
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/liushidai/ocichunk
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 锁内确认 main 未前进后移动 latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DIGEST}" ]]; then
+            echo "发布 job 未提供 digest，无法晋升 latest。" >&2
+            exit 1
+          fi
+          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
+          if [[ "${main_sha}" != "${GITHUB_SHA}" ]]; then
+            echo "main 已前进（${main_sha}），跳过 latest 晋升，避免回退。"
+            exit 0
+          fi
+          docker buildx imagetools create --tag "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
+          docker buildx imagetools inspect "${IMAGE}:latest"

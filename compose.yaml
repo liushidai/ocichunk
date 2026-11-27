@@ -8,10 +8,8 @@
 
 services:
   ocichunk:
-    build:
-      context: ./ocichunk
-      dockerfile: Dockerfile
-    image: ocichunk:1.0.0
+    image: ghcr.io/liushidai/ocichunk:latest
+    pull_policy: always
     restart: unless-stopped
     read_only: true
     user: '10001:10001'
